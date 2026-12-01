@@ -124,6 +124,9 @@ def distance_to_sigma(dist, n_pcs):
 
 def _whiten(A, B, C, trunc_sd=0.1):
     """Steps 1-3a: scale by ICV, rotate onto ICV principal components, whiten."""
+    # A = n x K matrix of n spatially gridded observations of K climate variables (mean over time; reference period)
+    # B = n x K matrix of n spatially gridded observations of K climate variables (mean over time; future period)
+    # C = T x K matrix of T concurrent annual observations of K climate variables at focal location 
     A, B, C = (np.asarray(x, dtype=float) for x in (A, B, C))
     if np.isnan(C).any():
         raise ValueError("C contains NaN; drop incomplete years first")
@@ -135,7 +138,7 @@ def _whiten(A, B, C, trunc_sd=0.1):
 
     # Step 2: PCA of the ICV. SVD of the centred C gives the same rotation as R's prcomp().
     center = C1.mean(axis=0)
-    _, S, Vt = np.linalg.svd(C1 - center, full_matrices=False)
+    _, S, Vt = np.linalg.svd(C1 - center, full_matrices=False) # singular value decomposition
     pc_sd = S / np.sqrt(T - 1)                       # = prcomp()$sdev
     n_pcs = int(np.sum(pc_sd > trunc_sd))            # truncation rule
     if n_pcs == 0:
@@ -207,3 +210,148 @@ def novelty_grid(A, B, C_all, trunc_sd=0.1, step=1, progress_every=2000):
         if progress_every and count % progress_every == 0:
             print(f"cell {i} / {n}")
     return {"sigma": sigma, "mahalanobis": mahal, "analog_idx": analog}
+
+
+def icv_varies(C, rtol=1e-6):
+    """
+    Standard deviation of each variable, and whether it varies enough to divide by.
+
+    Not simply sd > 0. A constant series stored as float32 gives a standard deviation
+    around 1e-8 rather than exactly zero, because the accumulation happens in float32.
+    That sneaks past a > 0 test and is then used as a divisor, producing enormous
+    nonsense sigma instead of an honest NaN. A variable whose spread is below one part
+    in a million of its own magnitude is constant for our purposes.
+
+    C : (..., T, K); the second-to-last axis is time. Returns (sd, ok), both (..., K).
+    """
+    C = np.asarray(C, dtype=float)
+    sd = C.std(axis=-2, ddof=1)
+    scale = np.maximum(np.abs(C.mean(axis=-2)), 1.0)
+    return sd, np.isfinite(sd) & (sd > rtol * scale)
+
+
+def local_sigma(A, B, C_all, trunc_sd=0.1, chunk=4000):
+    """
+    LOCAL CHANGE MAP: for every cell, how far its OWN future climate sits from its OWN
+    present climate, measured in that cell's own interannual variability.
+
+    This is NOT the analog calculation. analog_surface() asks "which cells look like this
+    one future climate"; this asks "how far has each cell moved from itself". There is no
+    nearest-neighbour search, so each cell is independent and the whole grid is one pass.
+
+    A     : (n, K)    present-period normals, one row per cell
+    B     : (n, K)    future-period normals, SAME cell order as A
+    C_all : (n, T, K) detrended annual values at each cell over the reference period.
+            Note the axis order: cell first. (novelty_grid() takes (T, n, K) instead -
+            that function predates this one and keeps the R script's layout.)
+
+    Every cell gets its own PCA, so n_pcs varies across the grid: a cell whose variables
+    barely vary, or vary together, keeps fewer PCs. That is why n_pcs is returned per
+    cell rather than as one number, and why sigma is converted with a per-cell df.
+
+    Cells with any missing value, or with zero variability in any variable, return NaN.
+
+    Returns dict of (n,) arrays: sigma, distance, n_pcs.
+    """
+    A = np.asarray(A, dtype=float)
+    B = np.asarray(B, dtype=float)
+    n, K = A.shape
+    sigma = np.full(n, np.nan)
+    dist = np.full(n, np.nan)
+    n_pcs = np.zeros(n, dtype=int)
+
+    # chunked so peak memory stays modest; the maths inside is fully vectorised, with one
+    # batched SVD per chunk instead of a Python loop over cells
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        C = np.asarray(C_all[start:stop], dtype=float)          # (m, T, K)
+        a, b = A[start:stop], B[start:stop]
+        T = C.shape[1]
+
+        sd = np.full((C.shape[0], K), np.nan)
+        varies = np.zeros((C.shape[0], K), dtype=bool)
+        finite = np.isfinite(C).all(axis=(1, 2))
+        if finite.any():
+            sd[finite], varies[finite] = icv_varies(C[finite])
+        usable = (finite & np.isfinite(a).all(axis=1) & np.isfinite(b).all(axis=1)
+                  & varies.all(axis=1))
+        if not usable.any():
+            continue
+        take = np.flatnonzero(usable)
+        Cu, au, bu, sdu = C[take], a[take], b[take], sd[take]
+
+        # Step 1-2: express in units of local ICV, then PCA of the ICV (as in _whiten)
+        C1 = Cu / sdu[:, None, :]
+        C1 = C1 - C1.mean(axis=1, keepdims=True)
+        _, S, Vt = np.linalg.svd(C1, full_matrices=False)       # Vt: (u, P, K), P=min(T,K)
+        pc_sd = S / np.sqrt(T - 1)
+        keep = pc_sd > trunc_sd                                 # truncation, per cell
+
+        # Step 3: the present -> future step, rotated onto those PCs and whitened.
+        # Centring cancels because this is a difference of two points, so it is omitted.
+        diff = (bu - au) / sdu                                  # (u, K)
+        proj = np.einsum("uk,upk->up", diff, Vt)                # (u, P) PC scores
+        scaled = np.where(keep, proj / np.where(keep, pc_sd, 1.0), 0.0)
+        d = np.sqrt((scaled ** 2).sum(axis=1))
+        k = keep.sum(axis=1)
+
+        out = take + start
+        dist[out] = d
+        n_pcs[out] = k
+        has_pcs = k > 0
+        if has_pcs.any():
+            sigma[out[has_pcs]] = distance_to_sigma(d[has_pcs], k[has_pcs])
+    return {"sigma": sigma, "distance": dist, "n_pcs": n_pcs}
+
+
+def local_sigma_ragged(A, B, C_all, trunc_sd=0.1, min_rows=3, progress_every=0):
+    """
+    Same question as local_sigma(), but each cell may have a DIFFERENT set of valid rows.
+
+    local_sigma() needs every row finite at every cell so it can run one batched SVD per
+    chunk. That is fast, but it throws away a whole cell because of a single bad year.
+    This version drops the bad ROWS per cell instead -- the same thing pool_members()
+    does for a focal location -- and so has to loop, because the cells no longer share a
+    shape. At ~18k cells that costs a second or two.
+
+    C_all : (n, R, K) with NaN in the rows that are not usable at that cell.
+    min_rows : a cell needs at least this many usable rows (member-years) to be used.
+
+    Returns dict of (n,) arrays: sigma, distance, n_pcs, n_rows (rows actually used).
+    """
+    A = np.asarray(A, dtype=float)
+    B = np.asarray(B, dtype=float)
+    n, K = A.shape
+    sigma = np.full(n, np.nan)
+    dist = np.full(n, np.nan)
+    n_pcs = np.zeros(n, dtype=int)
+    n_rows = np.zeros(n, dtype=int)
+
+    for i in range(n):
+        if not (np.isfinite(A[i]).all() and np.isfinite(B[i]).all()):
+            continue
+        Ci = np.asarray(C_all[i], dtype=float)
+        Ci = Ci[np.isfinite(Ci).all(axis=1)]           # drop unusable rows at THIS cell
+        R = Ci.shape[0]
+        if R < min_rows:
+            continue
+        sd, varies = icv_varies(Ci)
+        if not varies.all():
+            continue
+        n_rows[i] = R
+
+        C1 = Ci / sd
+        center = C1.mean(axis=0)
+        _, S, Vt = np.linalg.svd(C1 - center, full_matrices=False)
+        pc_sd = S / np.sqrt(R - 1)
+        keep = int(np.sum(pc_sd > trunc_sd))
+        if keep == 0:
+            continue
+        proj = ((B[i] - A[i]) / sd) @ Vt[:keep].T / pc_sd[:keep]
+        d = float(np.linalg.norm(proj))
+        dist[i] = d
+        n_pcs[i] = keep
+        sigma[i] = distance_to_sigma(d, keep)
+        if progress_every and i and i % progress_every == 0:
+            print(f"    cell {i} / {n}")
+    return {"sigma": sigma, "distance": dist, "n_pcs": n_pcs, "n_rows": n_rows}

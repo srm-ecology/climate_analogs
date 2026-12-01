@@ -42,7 +42,7 @@ FAMILIES = {
         "filename": "extreme_indices_{member:03d}.nc",
     },
     "precip_indices": {
-        "variables": ["CDD", "CWD", "PRCPTOT", "R96pTOT"],
+        "variables": ["CDD", "CWD", "PRCPTOT", "R95pTOT"],
         "filename": "precip_indices_{member:03d}.nc",
     },
 }

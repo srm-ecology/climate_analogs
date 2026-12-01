@@ -21,6 +21,11 @@ Usage (run from a folder that is NOT inside the data folders):
     python make_averages.py /path/to/L1 /path/to/output
     python make_averages.py /path/to/L1 /path/to/output --scenarios SSP245 --metrics PRECT
 
+    python 1_code_to_avg_files.py /mnt/research/nasabio/data/climate/L1 /mnt/research/nasabio/data/climate/L1/analog_data \
+    --scenarios SSP245 ARISE_SAI_1p0 ARISE_SAI_1p5 \
+    --members 006 007 008 009 010 \
+    --save-reference-members 
+
 Quick xarray vocabulary used below:
   Dataset   = a bundle of named variables sharing the same dimensions/coordinates
               (one netCDF file opens as one Dataset).
@@ -91,9 +96,21 @@ def load_members(group):
     # open_dataset is lazy: it reads only metadata until the values are needed
     datasets = [xr.open_dataset(p) for p in group["path"]]
     try:
-        # concat creates the new "member" axis. .load() then reads the values into
+        # Members can cover different year ranges (e.g. one member running a year longer).
+        # Keep only the years that EVERY member has, so each year of the ensemble mean
+        # averages the same set of members. Sets make this easy: set.intersection(...)
+        # returns the items present in all of them.
+        year_sets = [{int(y) for y in ds["year"].values} for ds in datasets]
+        common_years = sorted(set.intersection(*year_sets))
+        all_years = set.union(*year_sets)
+        if len(common_years) < len(all_years):
+            print(f"  NOTE: trimmed to years all members share; dropped {sorted(all_years - set(common_years))}")
+        trimmed = [ds.sel(year=common_years) for ds in datasets]
+
+        # concat creates the new "member" axis (join="exact" is now a safety net for
+        # lat/lon/year mismatches that remain). .load() then reads the values into
         # memory, which must happen BEFORE the files are closed below.
-        stacked = xr.concat(datasets, dim="member", join="exact").load()
+        stacked = xr.concat(trimmed, dim="member", join="exact").load()
     finally:
         # "finally" runs even if concat raised an error, so file handles never leak
         for ds in datasets:
