@@ -20,6 +20,13 @@ Usage (defaults are exactly the 3 sites x 3 scenarios asked for):
         /mnt/research/nasabio/data/climate/L1/analog_results \
         /mnt/research/nasabio/data/climate/L1/analog_results/panel_3x3.png
 
+    python 4_panel_figure.py \
+        /mnt/research/nasabio/data/climate/L1/analog_analysis/analog_results/v2_b229f0 \
+        /mnt/research/nasabio/data/climate/L1/analog_analysis/analog_results/v2_b229f0/panel_3x3.png \
+        --col baseline "SSP2-4.5 (no SAI)" \
+        --col ARISE-SAI-1.5 "ARISE-SAI 1.5" \
+        --col ARISE-SAI-1.0 "ARISE-SAI 1.0"
+
 To change which panels appear, repeat --row / --col (order on screen = order given):
 
     python 4_panel_figure.py <results_dir> <out.png> \
